@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const VERSION = 'V2.97';
+  const VERSION = 'V2.98';
   let latestRelease = null;
   let lastVersionCheckAt = 0;
   let versionCheckPromise = null;
