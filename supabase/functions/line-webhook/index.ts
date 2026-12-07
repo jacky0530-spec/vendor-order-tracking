@@ -1,3 +1,82 @@
+
+import postgres from "npm:postgres@3.4.3";
+
+// Verified LINE messages are durably stored through direct Postgres before HTTP 200.
+// This path deliberately bypasses PostgREST (currently returning PGRST303).
+const dbConnection = Deno.env.get("SUPABASE_DB_URL") ?? "";
+const orderInbox = dbConnection
+  ? postgres(dbConnection,{max:2,prepare:false,connect_timeout:6,idle_timeout:12})
+  : null;
+function inboxKey(event:any):string {
+  if(event?.type==="message"&&event?.message?.type==="text")
+    return "message:"+String(event.message.id??"");
+  if(event?.type==="unsend")return "unsend:"+String(event?.unsend?.messageId??"");
+  return "";
+}
+async function persistInbox(events:any[]) {
+  if(!orderInbox)throw new Error("direct_database_not_configured");
+  const eligible=events.filter(e=>inboxKey(e));
+  if(!eligible.length)return;
+  await orderInbox.begin(async(tx:any)=>{
+    for(const ev of eligible){
+      const key=inboxKey(ev);
+      if(!/^(?:message|unsend):[0-9]{10,40}$/.test(key))
+        throw new Error("invalid_line_message_id");
+      const ts=Number(ev.timestamp||Date.now());
+      const sourceId=String(ev?.source?.groupId??ev?.source?.roomId??ev?.source?.userId??"");
+      await tx`
+        insert into private.line_order_inbox
+          (message_id,event_type,event_payload,source_id,event_timestamp,status)
+        values(${key},${ev.type},${tx.json(ev)},${sourceId},to_timestamp(${ts}/1000.0),'queued')
+        on conflict(message_id) do nothing
+      `;
+    }
+  });
+}
+async function claimInbox(key:string) {
+  if(!orderInbox)return false;
+  const rows=await orderInbox`
+    update private.line_order_inbox
+    set status='processing',attempts=attempts+1,last_attempt_at=now(),
+        lease_expires_at=now()+interval '2 minutes',updated_at=now()
+    where message_id=${key}
+      and (status='queued' and (retry_after is null or retry_after<=now())
+        or status='processing' and lease_expires_at<now())
+    returning message_id
+  `;
+  return rows.length===1;
+}
+async function settleInbox(key:string,ok:boolean,reason="") {
+  if(!orderInbox)return;
+  await orderInbox`
+    update private.line_order_inbox
+    set status=${ok?"processed":"queued"},
+        last_error=${ok?null:String(reason).slice(0,300)},
+        processed_at=case when ${ok} then now() else processed_at end,
+        retry_after=case when ${ok} then null else now()+interval '90 seconds' end,
+        lease_expires_at=null,updated_at=now()
+    where message_id=${key}
+  `;
+}
+async function checkStoredBlocks(event:any){
+  if(!orderInbox)return false;
+  const blocks=splitOrderBlocks(String(event?.message?.text??""));
+  for(let i=0;i<Math.max(1,blocks.length);i++){
+    const id=String(event?.message?.id??"")+(blocks.length>1?":"+String(i+1):"");
+    const rows=await orderInbox`
+      select parse_status from public.line_events where line_message_id=${id} limit 1
+    `;
+    if(!rows.length || !["parsed","needs_review","ignored","duplicate"].includes(String(rows[0].parse_status)))
+      return false;
+  }
+  return true;
+}
+async function restIsHealthy(base:string,serviceRole:string){
+  try{await apiJson(base,serviceRole,"app_settings?select=key&limit=1");return true;}
+  catch(e){console.error("LINE order API unavailable (inbox retains events)",String(e).slice(0,280));return false;}
+}
+const QUEUE_RECEIPT="⚠️ 訂單訊息已安全暫存；系統資料服務暫時異常，恢復後將補處理。請保留原訊息，不必重複貼單。";
+
 const encoder=new TextEncoder();
 const json=(data:unknown,status=200)=>new Response(JSON.stringify(data),{status,headers:{"content-type":"application/json; charset=utf-8","cache-control":"no-store"}});
 
@@ -111,36 +190,78 @@ Deno.serve(async(req)=>{
   const events=Array.isArray(payload?.events)?payload.events:[];
   if(events.length===0){console.log("LINE verify OK");return json({ok:true,verify:true});}
 
+
   const base=Deno.env.get("SUPABASE_URL")??"";
   const serviceRole=Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")??"";
-  if(!base||!serviceRole){console.error("Worker dispatch config missing",{hasUrl:Boolean(base),hasServiceRole:Boolean(serviceRole)});return json({ok:true,accepted:true,worker_dispatched:false});}
-
   const unsendEvents=events.filter((e:any)=>e?.type==="unsend");
   const messageEvents=events.filter((e:any)=>e?.type==="message"&&e?.message?.type==="text");
+  const inboxEvents=[...unsendEvents,...messageEvents];
+
+  // Never acknowledge a verified LINE order unless it is durably persisted.
+  // On failure return HTTP 503 so LINE can redeliver (enable redelivery in LINE console).
+  try {
+    await persistInbox(inboxEvents);
+  }catch(e){
+    console.error("LINE durable inbox failed; returning 503 to prevent silent loss",String(e));
+    return json({ok:false,error:"line_inbox_unavailable"},503);
+  }
+  if(!base||!serviceRole){
+    console.error("LINE worker config missing; verified events saved",{
+      hasUrl:Boolean(base),hasServiceRole:Boolean(serviceRole)
+    });
+    return json({ok:true,accepted:true,durably_queued:true,worker_dispatched:false});
+  }
 
   const task=(async()=>{
-    try{
-      // Wholesale announcement groups are managed by the independent catalog-line-webhook.
-      for(const event of unsendEvents){
-        try{await processUnsend(event,base,serviceRole)}catch(e){console.error("LINE unsend failed",String(e));}
+    const healthy=await restIsHealthy(base,serviceRole);
+    if(!healthy){
+      for(const ev of messageEvents) {
+        try{await replyLine(String(ev.replyToken??""),QUEUE_RECEIPT)}
+        catch(e){console.error("LINE queue receipt failed",String(e));}
       }
-
-      if(!messageEvents.length)return;
-      const workerPayload={...payload,events:messageEvents};
-      const r=await fetch(`${base}/functions/v1/line-worker`,{method:"POST",headers:{"content-type":"application/json","authorization":`Bearer ${serviceRole}`},body:JSON.stringify(workerPayload)});
-      const t=await r.text();console.log("line-worker dispatch",r.status,t.slice(0,1200));
-      if(!r.ok)return;
-      let worker:any;try{worker=JSON.parse(t)}catch{return;}
-      const all=Array.isArray(worker?.results)?worker.results:[];
-      let cursor=0;
-      for(const event of messageEvents){
-        const count=Math.max(1,splitOrderBlocks(String(event.message.text??"")).length);
-        const own=all.slice(cursor,cursor+count);cursor+=count;
-        const text=resultText(own);
-        if(text)await replyLine(String(event.replyToken??""),text);
+      return;
+    }
+    for(const ev of unsendEvents){
+      const key=inboxKey(ev);
+      try{
+        if(!await claimInbox(key))continue;
+        await processUnsend(ev,base,serviceRole);
+        await settleInbox(key,true);
+      }catch(e){
+        console.error("LINE unsend processing delayed",String(e));
+        try{await settleInbox(key,false,"unsend_retry_required")}catch(err){console.error(String(err))}
       }
-    }catch(e){console.error("line webhook background task failed",String(e));}
+    }
+    for(const ev of messageEvents){
+      const key=inboxKey(ev);
+      try{
+        if(!await claimInbox(key))continue;
+        const workerPayload={...payload,events:[ev]};
+        const r=await fetch(`${base}/functions/v1/line-worker`,{
+          method:"POST",
+          headers:{"content-type":"application/json","authorization":`Bearer ${serviceRole}`},
+          body:JSON.stringify(workerPayload)
+        });
+        const raw=await r.text();
+        if(!r.ok)throw new Error("worker_http_"+r.status);
+        let data:any;try{data=JSON.parse(raw)}catch{throw new Error("worker_invalid_json")}
+        const items=Array.isArray(data?.results)?data.results:[];
+        const expected=Math.max(1,splitOrderBlocks(String(ev.message?.text??"")).length);
+        if(items.length<expected||items.some((x:any)=>x?.status==="error"))
+          throw new Error("worker_results_incomplete_or_error");
+        if(!await checkStoredBlocks(ev))throw new Error("order_blocks_not_fully_persisted");
+        await settleInbox(key,true);
+        const feedback=resultText(items);
+        if(feedback)await replyLine(String(ev.replyToken??""),feedback);
+      }catch(e){
+        console.error("LINE order safely queued for retry",String(e).slice(0,240));
+        try{await settleInbox(key,false,String(e))}catch(err){console.error("inbox_settle_failed",String(err))}
+        try{await replyLine(String(ev.replyToken??""),QUEUE_RECEIPT)}
+        catch(err){console.error("LINE queue receipt failed",String(err))}
+      }
+    }
   })();
   (globalThis as any).EdgeRuntime.waitUntil(task);
-  return json({ok:true,accepted:true});
+  return json({ok:true,accepted:true,durably_queued:true});
+
 });
