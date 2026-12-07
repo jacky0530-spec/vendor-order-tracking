@@ -1,6 +1,6 @@
 {
-  "version": "V2.97",
-  "build": "297-line-login-recovery",
+  "version": "V2.98",
+  "build": "298-pgrst303-read-retry",
   "published_at": "2026-11-27",
-  "description": "PGRST303 login session preservation and LINE durable inbox recovery"
+  "description": "Bounded read-only retry for intermittent PostgREST PGRST303 without refreshing a valid JWT"
 }
