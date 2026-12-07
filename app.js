@@ -64,6 +64,30 @@
     profile = null;
   }
 
+  function isTemporaryDataApiFailure(error) {
+    const message=String(error?.message || error || '');
+    return /PGRST303|JWT issued at future/i.test(message);
+  }
+  function showTemporaryOutage(error) {
+    showLoggedOut();
+    const retry=$('retryConnectBtn');
+    if(retry)retry.classList.remove('hidden');
+    setMessage('loginMsg',
+      '⚠️ 已取得登入憑證，但 Supabase 資料 API 暫時拒絕 JWT（PGRST303）。登入狀態已保留，請勿反覆重設密碼或重新建立帳號。管理端修復服務後可點「重新連線」。',
+      'error');
+    console.warn('Supabase temporary Data API login issue',String(error?.message||error).slice(0,150));
+  }
+  async function restorePersistedSession() {
+    const saved=JSON.parse(localStorage.getItem('vendor_order_session') || 'null');
+    if(!saved?.access_token || !saved?.user?.id)throw new Error('沒有可恢復的登入狀態，請使用帳號及密碼登入');
+    session=saved;
+    await loadProfile();
+    await showLoggedIn();
+    const retry=$('retryConnectBtn');
+    if(retry)retry.classList.add('hidden');
+    setMessage('loginMsg','');
+  }
+
   async function authFetch(url, options = {}, retry = true) {
     const headers = {
       apikey: KEY,
@@ -466,11 +490,26 @@
         setMessage('loginMsg','');
         document.documentElement.classList.add('app-booting');
         await showLoggedIn();
+        const retry=$('retryConnectBtn');if(retry)retry.classList.add('hidden');
       } catch (e) {
         bootDone();
-        clearSession();
-        setMessage('loginMsg', e.message, 'error');
+        if(isTemporaryDataApiFailure(e)&&session?.access_token)showTemporaryOutage(e);
+        else {
+          clearSession();
+          setMessage('loginMsg', e.message, 'error');
+        }
       }
+    });
+    const retry=$('retryConnectBtn');
+    if(retry)retry.addEventListener('click',async()=>{
+      retry.disabled=true;
+      setMessage('loginMsg','正在重新連接 Supabase 資料服務…');
+      try{await restorePersistedSession();}
+      catch(e){
+        bootDone();
+        if(isTemporaryDataApiFailure(e)&&session?.access_token)showTemporaryOutage(e);
+        else {clearSession();setMessage('loginMsg', e.message, 'error');}
+      }finally{retry.disabled=false;}
     });
 
     $('logoutBtn').addEventListener('click', () => { clearSession(); location.reload(); });
@@ -511,8 +550,11 @@
         await showLoggedIn();
       } else { bootDone(); }
     } catch (e) {
-      clearSession();
-      showLoggedOut();
+      if(isTemporaryDataApiFailure(e)&&session?.access_token)showTemporaryOutage(e);
+      else{
+        clearSession();
+        showLoggedOut();
+      }
       bootDone();
     }
   }
