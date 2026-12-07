@@ -1,6 +1,6 @@
 {
-  "version": "V2.96",
-  "build": "296-line-multi-groups",
+  "version": "V2.97",
+  "build": "297-line-login-recovery",
   "published_at": "2026-11-27",
-  "description": "Multi-select LINE groups and atomically fan out shared DM schedule"
+  "description": "PGRST303 login session preservation and LINE durable inbox recovery"
 }
