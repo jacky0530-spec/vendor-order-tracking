@@ -88,16 +88,30 @@
     setMessage('loginMsg','');
   }
 
-  async function authFetch(url, options = {}, retry = true) {
+  async function authFetch(url, options = {}, refreshAllowed = true, skewAttempt = 0) {
     const headers = {
       apikey: KEY,
       Authorization: `Bearer ${session?.access_token || ''}`,
       ...(options.headers || {})
     };
     const res = await fetch(url, { ...options, headers });
-    if (res.status === 401 && retry && session?.refresh_token) {
+    if (res.status !== 401) return res;
+    // A clock-skew rejection is not an expired session. Do not refresh the JWT:
+    // a newly-issued JWT may get the same PGRST303 error.
+    const errorBody = await res.clone().text().catch(() => '');
+    if (/PGRST303|JWT issued at future/i.test(errorBody)) {
+      const method = String(options.method || 'GET').toUpperCase();
+      if ((method === 'GET' || method === 'HEAD') && skewAttempt < 5) {
+        const delay = 600 + skewAttempt * 300;
+        await new Promise(resolve => setTimeout(resolve, delay));
+        return authFetch(url, options, refreshAllowed, skewAttempt + 1);
+      }
+      return res;
+    }
+    // Only a non-clock-skew 401 may trigger the regular session refresh path.
+    if (refreshAllowed && session?.refresh_token) {
       await refreshSession();
-      return authFetch(url, options, false);
+      return authFetch(url, options, false, 0);
     }
     return res;
   }
