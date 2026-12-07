@@ -7,8 +7,8 @@
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
-  <meta name="app-version" content="V2.96">
-  <title>廠商訂單追蹤系統 V2.96</title>
+  <meta name="app-version" content="V2.97">
+  <title>廠商訂單追蹤系統 V2.97</title>
   <style>
     /* 防止尚未完成登入還原/角色 UI 初始化時閃現原始介面 */
     html.app-booting body > header,
@@ -59,7 +59,8 @@ body:has(#customerView:not(.hidden)) .topbar .subtitle { display:none; }
       <label>密碼<input id="loginPassword" name="password" type="password" autocomplete="current-password"></label>
       <button id="loginBtn" type="submit" class="btn primary wide">登入</button>
     </form>
-    <div id="loginMsg" class="message"></div>
+    <div id="loginMsg" class="message" role="status"></div>
+    <button id="retryConnectBtn" type="button" class="btn secondary wide hidden" style="margin-top:9px">重新連線（保留已登入狀態）</button>
 
     <details class="setup-box hidden">
       <summary>首次建立管理員</summary>
@@ -206,16 +207,16 @@ body:has(#customerView:not(.hidden)) .topbar .subtitle { display:none; }
   </section>
 </main>
 
-<footer>Vendor Order Tracking V2.96</footer>
+<footer>Vendor Order Tracking V2.97</footer>
 
 <script src="./config.js?build=229-stable1"></script>
-<script src="./app.js?build=265-no-flash"></script>
+<script src="./app.js?build=297-line-login-recovery"></script>
 <script src="./shipping-reports.js?build=229-stable1"></script>
 <script src="./item-shipping-v2.js?build=229-stable1"></script>
 <script src="./cross-order-shipping.js?build=229-stable1"></script>
 <script src="./vendor-click-reliability-v228.js?build=229-stable1"></script>
 <script src="./responsive.js?build=229-stable1"></script>
-<script src="./admin-tools-v228.js?build=296-line-multi-groups"></script>
+<script src="./admin-tools-v228.js?build=297-line-login-recovery"></script>
 <script src="./partial-shipping-v229.js?build=229-stable1"></script>
 <script src="./partial-tracking-admin-v229.js?build=229-stable1"></script>
 <script src="./admin-shipping-progress-v229.js?build=229-stable1"></script>
